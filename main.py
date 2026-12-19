@@ -25,9 +25,9 @@ if not BOT_TOKEN:
 if not GEMINI_API_KEY:
     raise RuntimeError("Falta la variable de entorno GEMINI_API_KEY.")
 
-MODELO_PRINCIPAL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+MODELO_PRINCIPAL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash-lite")
 MODELOS_RESPALDO = os.getenv(
-    "GEMINI_FALLBACKS", "gemini-2.5-flash,gemini-2.5-flash-lite"
+    "GEMINI_FALLBACKS", "gemini-2.5-flash-lite,gemini-2.5-flash"
 ).split(",")
 MODELOS_GEMINI = [MODELO_PRINCIPAL] + [
     m.strip() for m in MODELOS_RESPALDO if m.strip() and m.strip() != MODELO_PRINCIPAL
@@ -35,6 +35,11 @@ MODELOS_GEMINI = [MODELO_PRINCIPAL] + [
 
 OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "qwen/qwen2.5-vl-32b-instruct:free")
 GROQ_MODEL = os.getenv("GROQ_MODEL", "meta-llama/llama-4-scout-17b-16e-instruct")
+
+MAX_TOKENS_SALIDA = int(os.getenv("MAX_TOKENS_SALIDA", "600"))
+TIMEOUT_GEMINI_S = float(os.getenv("TIMEOUT_GEMINI_S", "8.0"))
+TIMEOUT_GROQ_S = float(os.getenv("TIMEOUT_GROQ_S", "10.0"))
+TIMEOUT_OPENROUTER_S = float(os.getenv("TIMEOUT_OPENROUTER_S", "15.0"))
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("bot")
@@ -44,13 +49,16 @@ bot = telebot.TeleBot(BOT_TOKEN, threaded=True)
 
 app = Flask(__name__)
 
+
 @app.route("/")
 def home():
     return "¡Tutor de bots UNAP Iquitos activo y corriendo!"
 
+
 def run_web_server():
     port = int(os.environ.get("PORT", 8080))
     app.run(host="0.0.0.0", port=port)
+
 
 Thread(target=run_web_server, daemon=True).start()
 print(">> Servidor de mantenimiento Flask iniciado correctamente.")
@@ -85,32 +93,57 @@ Procesa el archivo, texto o imagen aplicando estrictamente estas reglas de inmed
 CODIGOS_REINTENTABLES = (429, 500, 502, 503, 504)
 
 
-def consultar_gemini(contenido, intentos_por_modelo=1):
-    config = types.GenerateContentConfig(system_instruction=PROMPT_SISTEMA)
+def preparar_imagen_jpeg(raw_bytes: bytes, max_lado: int = 1024, calidad: int = 80) -> bytes:
+    img = Image.open(BytesIO(raw_bytes))
+    if img.mode not in ("RGB", "L"):
+        img = img.convert("RGB")
+    elif img.mode == "L":
+        img = img.convert("RGB")
+    img.thumbnail((max_lado, max_lado))
+    buf = BytesIO()
+    img.save(buf, format="JPEG", quality=calidad, optimize=True)
+    return buf.getvalue()
+
+
+def consultar_gemini(texto_usuario: str, imagen_bytes: bytes | None = None):
+    config = types.GenerateContentConfig(
+        system_instruction=PROMPT_SISTEMA,
+        max_output_tokens=MAX_TOKENS_SALIDA,
+        temperature=0.3,
+        http_options=types.HttpOptions(timeout=int(TIMEOUT_GEMINI_S * 1000)),
+    )
+
+    contenido = []
+    if texto_usuario:
+        contenido.append(f"Nota del usuario: {texto_usuario}")
+    if imagen_bytes:
+        contenido.append(types.Part.from_bytes(data=imagen_bytes, mime_type="image/jpeg"))
+    if not contenido:
+        contenido.append("Analiza y responde.")
+
     for modelo in MODELOS_GEMINI:
-        for intento in range(intentos_por_modelo):
-            try:
-                r = client.models.generate_content(
-                    model=modelo,
-                    contents=contenido,
-                    config=config,
-                )
-                if r.text:
-                    return r.text
-                log.warning("Respuesta vacia de %s", modelo)
-                break
-            except errors.APIError as e:
-                log.warning("Gemini %s fallo (intento %d): %s %s", modelo, intento + 1, e.code, e.message)
-                if e.code in CODIGOS_REINTENTABLES:
-                    time.sleep(2 ** intento)
-                    continue
-                if e.code == 404:
-                    break
-                break
+        try:
+            r = client.models.generate_content(
+                model=modelo,
+                contents=contenido,
+                config=config,
+            )
+            if r.text:
+                log.info("Respuesta via Gemini (%s)", modelo)
+                return r.text
+            log.warning("Respuesta vacia de %s", modelo)
+        except errors.APIError as e:
+            log.warning("Gemini %s fallo: %s %s", modelo, e.code, e.message)
+            if e.code in CODIGOS_REINTENTABLES:
+                time.sleep(0.3)
+            if e.code == 404:
+                continue
+        except Exception as e:
+            log.warning("Gemini %s timeout/error: %s", modelo, e)
     return None
 
 
-def consultar_openrouter(texto_usuario, imagen_bytes=None):
+def consultar_openrouter(texto_usuario: str, imagen_bytes: bytes | None = None):
     if not OPENROUTER_API_KEY:
         return None
     try:
@@ -130,23 +163,24 @@ def consultar_openrouter(texto_usuario, imagen_bytes=None):
             },
             json={
                 "model": OPENROUTER_MODEL,
+                "max_tokens": MAX_TOKENS_SALIDA,
                 "messages": [
                     {"role": "system", "content": PROMPT_SISTEMA},
                     {"role": "user", "content": user_content},
                 ],
             },
-            timeout=40,
+            timeout=TIMEOUT_OPENROUTER_S,
         )
         if r.status_code == 200:
-            data = r.json()
-            return data["choices"][0]["message"]["content"]
+            log.info("Respuesta via OpenRouter (%s)", OPENROUTER_MODEL)
+            return r.json()["choices"][0]["message"]["content"]
         log.warning("OpenRouter fallo: %s %s", r.status_code, r.text[:200])
     except Exception as e:
         log.warning("Excepcion en OpenRouter: %s", e)
     return None
 
 
-def consultar_groq(texto_usuario, imagen_bytes=None):
+def consultar_groq(texto_usuario: str, imagen_bytes: bytes | None = None):
     if not GROQ_API_KEY:
         return None
     try:
@@ -166,16 +200,18 @@ def consultar_groq(texto_usuario, imagen_bytes=None):
             },
             json={
                 "model": GROQ_MODEL,
+                "max_tokens": MAX_TOKENS_SALIDA,
+                "temperature": 0.3,
                 "messages": [
                     {"role": "system", "content": PROMPT_SISTEMA},
                     {"role": "user", "content": user_content},
                 ],
             },
-            timeout=30,
+            timeout=TIMEOUT_GROQ_S,
         )
         if r.status_code == 200:
-            data = r.json()
-            return data["choices"][0]["message"]["content"]
+            log.info("Respuesta via Groq (%s)", GROQ_MODEL)
+            return r.json()["choices"][0]["message"]["content"]
         log.warning("Groq fallo: %s %s", r.status_code, r.text[:200])
     except Exception as e:
         log.warning("Excepcion en Groq: %s", e)
@@ -197,36 +233,26 @@ def handle_message(message):
     status_msg = bot.send_message(chat_id, "Analizando...")
 
     try:
-        contenido_gemini = []
         imagen_bytes = None
-
-        if texto_usuario:
-            contenido_gemini.append(f"Nota del usuario: {texto_usuario}")
-
         if message.content_type == "photo":
             file_info = bot.get_file(message.photo[-1].file_id)
-            imagen_bytes = bot.download_file(file_info.file_path)
-            img = Image.open(BytesIO(imagen_bytes))
-            img.load()
-            contenido_gemini.append(img)
+            raw_bytes = bot.download_file(file_info.file_path)
+            imagen_bytes = preparar_imagen_jpeg(raw_bytes)
 
-        if not contenido_gemini:
-            contenido_gemini.append("Analiza y responde.")
-
-        # 1. Con foto: Groq visión primero (rapidísimo)
-        #    Solo texto: Gemini primero
         if imagen_bytes is not None:
-            respuesta = consultar_groq(texto_usuario, imagen_bytes=imagen_bytes)
+            # Con imagen: Gemini primero, luego Groq, luego OpenRouter
+            respuesta = consultar_gemini(texto_usuario, imagen_bytes=imagen_bytes)
             if respuesta is None:
-                respuesta = consultar_gemini(contenido_gemini)
+                respuesta = consultar_groq(texto_usuario, imagen_bytes=imagen_bytes)
+            if respuesta is None:
+                respuesta = consultar_openrouter(texto_usuario, imagen_bytes=imagen_bytes)
         else:
-            respuesta = consultar_gemini(contenido_gemini)
+            # Solo texto: Groq primero, luego Gemini, luego OpenRouter
+            respuesta = consultar_groq(texto_usuario, imagen_bytes=None)
             if respuesta is None:
-                respuesta = consultar_groq(texto_usuario, imagen_bytes=None)
-
-        # 2. Respaldo final: OpenRouter
-        if respuesta is None:
-            respuesta = consultar_openrouter(texto_usuario, imagen_bytes=imagen_bytes)
+                respuesta = consultar_gemini(texto_usuario, imagen_bytes=None)
+            if respuesta is None:
+                respuesta = consultar_openrouter(texto_usuario, imagen_bytes=None)
 
         if respuesta is None:
             respuesta = "Todos los motores estan saturados en este momento. Reenviamelo en unos segundos."
