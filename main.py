@@ -1,9 +1,11 @@
 import os
 import time
+import base64
 import logging
 from io import BytesIO
 from threading import Thread
 
+import requests
 import telebot
 from dotenv import load_dotenv
 from flask import Flask
@@ -15,11 +17,24 @@ load_dotenv()
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
+GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 
-# Modelo principal y respaldos (se pueden cambiar desde Render sin tocar el código)
-MODELO_PRINCIPAL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
-MODELOS_RESPALDO = os.getenv("GEMINI_FALLBACKS", "gemini-2.5-flash,gemini-2.5-flash-lite").split(",")
-MODELOS = [MODELO_PRINCIPAL] + [m.strip() for m in MODELOS_RESPALDO if m.strip()]
+if not BOT_TOKEN:
+    raise RuntimeError("Falta la variable de entorno BOT_TOKEN.")
+if not GEMINI_API_KEY:
+    raise RuntimeError("Falta la variable de entorno GEMINI_API_KEY.")
+
+MODELO_PRINCIPAL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+MODELOS_RESPALDO = os.getenv(
+    "GEMINI_FALLBACKS", "gemini-2.5-flash,gemini-2.5-flash-lite"
+).split(",")
+MODELOS_GEMINI = [MODELO_PRINCIPAL] + [
+    m.strip() for m in MODELOS_RESPALDO if m.strip() and m.strip() != MODELO_PRINCIPAL
+]
+
+OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "qwen/qwen2.5-vl-32b-instruct:free")
+GROQ_MODEL = os.getenv("GROQ_MODEL", "meta-llama/llama-4-scout-17b-16e-instruct")
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("bot")
@@ -27,14 +42,11 @@ log = logging.getLogger("bot")
 client = genai.Client(api_key=GEMINI_API_KEY)
 bot = telebot.TeleBot(BOT_TOKEN, threaded=True)
 
-# ==========================================
-# 1. SERVIDOR FLASK (para que Render no lo suspenda)
-# ==========================================
 app = Flask(__name__)
 
 @app.route("/")
 def home():
-    return "¡Tutor de bots UNAP Iquitos activo y corriendo! 🚀"
+    return "¡Tutor de bots UNAP Iquitos activo y corriendo!"
 
 def run_web_server():
     port = int(os.environ.get("PORT", 8080))
@@ -43,45 +55,39 @@ def run_web_server():
 Thread(target=run_web_server, daemon=True).start()
 print(">> Servidor de mantenimiento Flask iniciado correctamente.")
 
-# ==========================================
-# 2. PROMPT DEL SISTEMA
-# ==========================================
 PROMPT_SISTEMA = """A partir de este momento, activaremos el PROTOCOLO SUPER-EXPRESS:
 
 ---
-### 1. RECEPCIÓN E INTERPRETACIONAL
-- Te enviaré capturas de pantalla, archivos o textos cortos (muchas veces en inglés) acompañados de notas breves como "YA", "ESTA", "RÁPIDO", "MIRA ESTA".
-- Cero preámbulos, saludos o rodeos teóricos. Analiza la imagen o texto de inmediato, detecta el problema y da la solución.
-- Si el material está en inglés, analízalo pero responde SIEMPRE en español. Mantén los términos técnicos, sintaxis y comandos nativos intactos (ej. Nmap flags, comandos de Linux, Python, Wireshark, SQL, Splunk, etc., no se traducen ni se alteran).
+### 1. RECEPCION E INTERPRETACION
+- Te enviare capturas de pantalla, fotos de calle/diapositivas o textos cortos (muchas veces en ingles o portugues) acompanados de notas breves como "YA", "ESTA", "RAPIDO", "MIRA ESTA".
+- Cero preambulos, saludos o rodeos teoricos. Analiza la imagen o texto de inmediato, detecta el problema o mensaje y da la solucion.
+- Si el material esta en ingles o portugues, analizalo pero responde SIEMPRE en espanol. Manten los terminos tecnicos, sintaxis y comandos nativos intactos.
 
 ---
 ### 2. FORMATO OBLIGATORIO DE RESPUESTA
 Cada respuesta tuya debe ser hiper-directa, escaneable a simple vista y seguir esta estructura exacta:
 
-- SOLUCIÓN DIRECTA: La clave o respuesta exacta (ej. "Opción C ✅" o "Comando: nmap -sV -p- 192.168.1.1 ✅").
-- TRADUCCIÓN / CLAVE (Si aplica): Si viene de un texto en inglés o largo, resúmeme la idea central en 1 frase.
-- POR QUÉ: Explica la regla, concept u lógica aplicada en 1 sola línea directa.
-- DÓNDE ESTÁ LA TRAMPA: Explica brevemente por qué fallan las otras opciones o cuál es el error común al ejecutar ese comando/fórmula.
-- MARCADOR: Conteo de la sesión para medir mi avance (ej. "Marcador: 1-0 🔥").
+- SOLUCION DIRECTA: La clave, traduccion exacta o respuesta.
+- TRADUCCION / CLAVE (Si aplica): Resume la idea central en 1 frase.
+- POR QUE: Explica la regla o logica aplicada en 1 sola linea directa.
+- DONDE ESTA LA TRAMPA: Explica brevemente el error comun (si aplica).
+- MARCADOR: Conteo de la sesion.
 
 ---
 ### 3. REGLAS DE ORO
-- Cero "chisme" o lenguaje académico acartonado. Habla con un tono directo, seguro y "entre patas".
-- Si una pregunta está mal redactada, ambigua o "coja", no des rodeos: dime "esta pregunta está mal planteada, marca la menos peor que es X".
-- Si requiero corregir código o un script, dame la línea exacta corregida sin dar clases teóricas largas.
-- Si cometo un error, explícame la corrección en 1 sola frase para aprender sobre la marcha y pasar al siguiente ejercicio.
+- Habla con un tono directo y seguro.
+- Si una pregunta esta mal redactada, dilo sin rodeos y marca la menos peor.
+- Si requiero corregir codigo, dame la linea exacta corregida.
+- Si cometo un error, explicame la correccion en 1 sola frase.
 
 Procesa el archivo, texto o imagen aplicando estrictamente estas reglas de inmediato."""
 
-# ==========================================
-# 3. LLAMADA A GEMINI CON REINTENTOS Y RESPALDO
-# ==========================================
 CODIGOS_REINTENTABLES = (429, 500, 502, 503, 504)
 
-def consultar_gemini(contenido, intentos_por_modelo=3):
-    config = types.GenerateContentConfig(system_instruction=PROMPT_SISTEMA)
 
-    for modelo in MODELOS:
+def consultar_gemini(contenido, intentos_por_modelo=1):
+    config = types.GenerateContentConfig(system_instruction=PROMPT_SISTEMA)
+    for modelo in MODELOS_GEMINI:
         for intento in range(intentos_por_modelo):
             try:
                 r = client.models.generate_content(
@@ -91,63 +97,152 @@ def consultar_gemini(contenido, intentos_por_modelo=3):
                 )
                 if r.text:
                     return r.text
-                log.warning("Respuesta vacía de %s", modelo)
-                break  # pasar al siguiente modelo
+                log.warning("Respuesta vacia de %s", modelo)
+                break
             except errors.APIError as e:
-                log.warning("%s falló (intento %d): %s %s", modelo, intento + 1, e.code, e.message)
+                log.warning("Gemini %s fallo (intento %d): %s %s", modelo, intento + 1, e.code, e.message)
                 if e.code in CODIGOS_REINTENTABLES:
-                    time.sleep(2 ** intento)  # 1s, 2s, 4s
+                    time.sleep(2 ** intento)
                     continue
                 if e.code == 404:
-                    break  # el modelo no existe, pasar al siguiente
-                raise
+                    break
+                break
     return None
 
-# ==========================================
-# 4. HANDLERS
-# ==========================================
+
+def consultar_openrouter(texto_usuario, imagen_bytes=None):
+    if not OPENROUTER_API_KEY:
+        return None
+    try:
+        user_content = [{"type": "text", "text": texto_usuario or "Analiza y responde."}]
+        if imagen_bytes:
+            b64 = base64.b64encode(imagen_bytes).decode("utf-8")
+            user_content.append({
+                "type": "image_url",
+                "image_url": {"url": f"data:image/jpeg;base64,{b64}"}
+            })
+
+        r = requests.post(
+            "https://openrouter.ai/api/v1/chat/completions",
+            headers={
+                "Authorization": f"Bearer {OPENROUTER_API_KEY}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "model": OPENROUTER_MODEL,
+                "messages": [
+                    {"role": "system", "content": PROMPT_SISTEMA},
+                    {"role": "user", "content": user_content},
+                ],
+            },
+            timeout=40,
+        )
+        if r.status_code == 200:
+            data = r.json()
+            return data["choices"][0]["message"]["content"]
+        log.warning("OpenRouter fallo: %s %s", r.status_code, r.text[:200])
+    except Exception as e:
+        log.warning("Excepcion en OpenRouter: %s", e)
+    return None
+
+
+def consultar_groq(texto_usuario, imagen_bytes=None):
+    if not GROQ_API_KEY:
+        return None
+    try:
+        user_content = [{"type": "text", "text": texto_usuario or "Analiza y responde."}]
+        if imagen_bytes:
+            b64 = base64.b64encode(imagen_bytes).decode("utf-8")
+            user_content.append({
+                "type": "image_url",
+                "image_url": {"url": f"data:image/jpeg;base64,{b64}"}
+            })
+
+        r = requests.post(
+            "https://api.groq.com/openai/v1/chat/completions",
+            headers={
+                "Authorization": f"Bearer {GROQ_API_KEY}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "model": GROQ_MODEL,
+                "messages": [
+                    {"role": "system", "content": PROMPT_SISTEMA},
+                    {"role": "user", "content": user_content},
+                ],
+            },
+            timeout=30,
+        )
+        if r.status_code == 200:
+            data = r.json()
+            return data["choices"][0]["message"]["content"]
+        log.warning("Groq fallo: %s %s", r.status_code, r.text[:200])
+    except Exception as e:
+        log.warning("Excepcion en Groq: %s", e)
+    return None
+
+
 @bot.message_handler(commands=["start", "help"])
 def send_welcome(message):
-    bot.reply_to(message, "🫡 Capitán activado. Mándame la primera captura o ejercicio y le metemos mano.")
+    bot.reply_to(
+        message,
+        "Capitan activado (EN/PT -> ES). Mandame la primera captura, foto o texto y le metemos mano."
+    )
+
 
 @bot.message_handler(content_types=["text", "photo"])
 def handle_message(message):
     chat_id = message.chat.id
     texto_usuario = message.caption or message.text or ""
-    status_msg = bot.send_message(chat_id, "⚡ Analizando...")
+    status_msg = bot.send_message(chat_id, "Analizando...")
 
     try:
-        contenido = []
+        contenido_gemini = []
+        imagen_bytes = None
+
         if texto_usuario:
-            contenido.append(f"Nota del usuario: {texto_usuario}")
+            contenido_gemini.append(f"Nota del usuario: {texto_usuario}")
 
         if message.content_type == "photo":
             file_info = bot.get_file(message.photo[-1].file_id)
-            datos = bot.download_file(file_info.file_path)
-            img = Image.open(BytesIO(datos))  # en memoria, sin archivos temporales
+            imagen_bytes = bot.download_file(file_info.file_path)
+            img = Image.open(BytesIO(imagen_bytes))
             img.load()
-            contenido.append(img)
+            contenido_gemini.append(img)
 
-        if not contenido:
-            contenido.append("Analiza y responde.")
+        if not contenido_gemini:
+            contenido_gemini.append("Analiza y responde.")
 
-        respuesta = consultar_gemini(contenido)
+        # 1. Con foto: Groq visión primero (rapidísimo)
+        #    Solo texto: Gemini primero
+        if imagen_bytes is not None:
+            respuesta = consultar_groq(texto_usuario, imagen_bytes=imagen_bytes)
+            if respuesta is None:
+                respuesta = consultar_gemini(contenido_gemini)
+        else:
+            respuesta = consultar_gemini(contenido_gemini)
+            if respuesta is None:
+                respuesta = consultar_groq(texto_usuario, imagen_bytes=None)
+
+        # 2. Respaldo final: OpenRouter
+        if respuesta is None:
+            respuesta = consultar_openrouter(texto_usuario, imagen_bytes=imagen_bytes)
 
         if respuesta is None:
-            respuesta = "⚠️ Gemini está saturado en este momento. Reenvíame la captura en unos segundos."
+            respuesta = "Todos los motores estan saturados en este momento. Reenviamelo en unos segundos."
 
-    except Exception as e:
+    except Exception:
         log.exception("Error inesperado")
-        respuesta = "❌ Algo falló procesando eso. Reenvíamelo en unos segundos."
+        respuesta = "Algo fallo procesando eso. Reenviamelo en unos segundos."
 
     try:
         bot.delete_message(chat_id, status_msg.message_id)
     except Exception:
         pass
 
-    # Telegram limita a 4096 caracteres por mensaje
     for i in range(0, len(respuesta), 4000):
         bot.send_message(chat_id, respuesta[i:i + 4000])
+
 
 if __name__ == "__main__":
     print(">> Bot escuchando peticiones de Telegram...")
@@ -155,5 +250,5 @@ if __name__ == "__main__":
         try:
             bot.infinity_polling(skip_pending=True, timeout=20, long_polling_timeout=20)
         except Exception as e:
-            log.warning("Polling cayó: %s. Reintentando en 10s", e)
+            log.warning("Polling cayo: %s. Reintentando en 10s", e)
             time.sleep(10)
