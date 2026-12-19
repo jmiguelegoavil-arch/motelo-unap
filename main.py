@@ -27,7 +27,7 @@ if not GEMINI_API_KEY:
 
 MODELO_PRINCIPAL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
 MODELOS_RESPALDO = os.getenv(
-    "GEMINI_FALLBACKS", "gemini-2.5-flash,gemini-2.5-flash-lite"
+    "GEMINI_FALLBACKS", "gemini-2.5-flash-lite"
 ).split(",")
 MODELOS_GEMINI = [MODELO_PRINCIPAL] + [
     m.strip() for m in MODELOS_RESPALDO if m.strip() and m.strip() != MODELO_PRINCIPAL
@@ -102,47 +102,14 @@ def consultar_gemini(contenido, intentos_por_modelo=1):
             except errors.APIError as e:
                 log.warning("Gemini %s fallo (intento %d): %s %s", modelo, intento + 1, e.code, e.message)
                 if e.code in CODIGOS_REINTENTABLES:
-                    time.sleep(2 ** intento)
+                    time.sleep(1)
                     continue
                 if e.code == 404:
                     break
                 break
-    return None
-
-
-def consultar_openrouter(texto_usuario, imagen_bytes=None):
-    if not OPENROUTER_API_KEY:
-        return None
-    try:
-        user_content = [{"type": "text", "text": texto_usuario or "Analiza y responde."}]
-        if imagen_bytes:
-            b64 = base64.b64encode(imagen_bytes).decode("utf-8")
-            user_content.append({
-                "type": "image_url",
-                "image_url": {"url": f"data:image/jpeg;base64,{b64}"}
-            })
-
-        r = requests.post(
-            "https://openrouter.ai/api/v1/chat/completions",
-            headers={
-                "Authorization": f"Bearer {OPENROUTER_API_KEY}",
-                "Content-Type": "application/json",
-            },
-            json={
-                "model": OPENROUTER_MODEL,
-                "messages": [
-                    {"role": "system", "content": PROMPT_SISTEMA},
-                    {"role": "user", "content": user_content},
-                ],
-            },
-            timeout=40,
-        )
-        if r.status_code == 200:
-            data = r.json()
-            return data["choices"][0]["message"]["content"]
-        log.warning("OpenRouter fallo: %s %s", r.status_code, r.text[:200])
-    except Exception as e:
-        log.warning("Excepcion en OpenRouter: %s", e)
+            except Exception as e:
+                log.warning("Excepcion Gemini %s: %s", modelo, e)
+                break
     return None
 
 
@@ -171,7 +138,7 @@ def consultar_groq(texto_usuario, imagen_bytes=None):
                     {"role": "user", "content": user_content},
                 ],
             },
-            timeout=30,
+            timeout=25,
         )
         if r.status_code == 200:
             data = r.json()
@@ -179,6 +146,42 @@ def consultar_groq(texto_usuario, imagen_bytes=None):
         log.warning("Groq fallo: %s %s", r.status_code, r.text[:200])
     except Exception as e:
         log.warning("Excepcion en Groq: %s", e)
+    return None
+
+
+def consultar_openrouter(texto_usuario, imagen_bytes=None):
+    if not OPENROUTER_API_KEY:
+        return None
+    try:
+        user_content = [{"type": "text", "text": texto_usuario or "Analiza y responde."}]
+        if imagen_bytes:
+            b64 = base64.b64encode(imagen_bytes).decode("utf-8")
+            user_content.append({
+                "type": "image_url",
+                "image_url": {"url": f"data:image/jpeg;base64,{b64}"}
+            })
+
+        r = requests.post(
+            "https://openrouter.ai/api/v1/chat/completions",
+            headers={
+                "Authorization": f"Bearer {OPENROUTER_API_KEY}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "model": OPENROUTER_MODEL,
+                "messages": [
+                    {"role": "system", "content": PROMPT_SISTEMA},
+                    {"role": "user", "content": user_content},
+                ],
+            },
+            timeout=25,
+        )
+        if r.status_code == 200:
+            data = r.json()
+            return data["choices"][0]["message"]["content"]
+        log.warning("OpenRouter fallo: %s %s", r.status_code, r.text[:200])
+    except Exception as e:
+        log.warning("Excepcion en OpenRouter: %s", e)
     return None
 
 
@@ -213,18 +216,14 @@ def handle_message(message):
         if not contenido_gemini:
             contenido_gemini.append("Analiza y responde.")
 
-        # 1. Con foto: Groq visión primero (rapidísimo)
-        #    Solo texto: Gemini primero
-        if imagen_bytes is not None:
-            respuesta = consultar_groq(texto_usuario, imagen_bytes=imagen_bytes)
-            if respuesta is None:
-                respuesta = consultar_gemini(contenido_gemini)
-        else:
-            respuesta = consultar_gemini(contenido_gemini)
-            if respuesta is None:
-                respuesta = consultar_groq(texto_usuario, imagen_bytes=None)
+        # 1. Groq primero SIEMPRE (texto o imagen con visión)
+        respuesta = consultar_groq(texto_usuario, imagen_bytes=imagen_bytes)
 
-        # 2. Respaldo final: OpenRouter
+        # 2. Si Groq falla -> Gemini (soporta texto e imagen)
+        if respuesta is None:
+            respuesta = consultar_gemini(contenido_gemini)
+
+        # 3. Si ambos fallan -> OpenRouter (soporta texto e imagen)
         if respuesta is None:
             respuesta = consultar_openrouter(texto_usuario, imagen_bytes=imagen_bytes)
 
@@ -248,7 +247,12 @@ if __name__ == "__main__":
     print(">> Bot escuchando peticiones de Telegram...")
     while True:
         try:
-            bot.infinity_polling(skip_pending=True, timeout=20, long_polling_timeout=20)
+            bot.infinity_polling(
+                skip_pending=True,
+                timeout=20,
+                long_polling_timeout=20,
+                threaded=True,
+            )
         except Exception as e:
             log.warning("Polling cayo: %s. Reintentando en 10s", e)
             time.sleep(10)
